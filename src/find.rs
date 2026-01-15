@@ -24,11 +24,31 @@
 //! Utilities to find the correct SSH agent socket.
 
 use log::{debug, info, trace};
+use std::cmp::Ordering;
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::{fs, path::PathBuf};
 use tokio::net::UnixStream;
+
+/// Sorts paths by creation time (ctime) descending, then alphabetically ascending.
+/// Paths where ctime cannot be retrieved are sorted last.
+fn sort_by_ctime_then_name(paths: &mut [(PathBuf, Option<i64>)]) {
+    paths.sort_by(|(path_a, ctime_a), (path_b, ctime_b)| {
+        match (ctime_a, ctime_b) {
+            (Some(a), Some(b)) => {
+                // Primary: ctime descending (newest first)
+                match b.cmp(a) {
+                    Ordering::Equal => path_a.cmp(path_b), // Secondary: alphabetical
+                    other => other,
+                }
+            }
+            (Some(_), None) => Ordering::Less,    // Paths with ctime come first
+            (None, Some(_)) => Ordering::Greater, // Paths without ctime come last
+            (None, None) => path_a.cmp(path_b),   // Both missing: alphabetical
+        }
+    });
+}
 
 /// Syntactic sugar to instantiate an error.
 #[macro_export]
@@ -100,13 +120,14 @@ async fn find_in_subdir(dir: &Path) -> Option<UnixStream> {
         };
 
         let candidate = entry.path();
-        candidates.push(candidate);
+        let ctime = fs::metadata(&candidate).ok().map(|m| m.ctime());
+        candidates.push((candidate, ctime));
     }
 
-    // The sorting is unnecessary but it helps with testing certain conditions.
-    candidates.sort();
+    // Sort by ctime descending (newest first), then alphabetically.
+    sort_by_ctime_then_name(&mut candidates);
 
-    for candidate in candidates {
+    for (candidate, _) in candidates {
         let socket = match try_open(&candidate).await {
             Ok(socket) => socket,
             Err(e) => {
@@ -200,13 +221,14 @@ async fn find_in_shared_dir(dir: &Path, our_uid: libc::uid_t) -> Option<UnixStre
             }
         };
 
-        subdirs.push(path);
+        let ctime = fs::metadata(&path).ok().map(|m| m.ctime());
+        subdirs.push((path, ctime));
     }
 
-    // The sorting is unnecessary but it helps with testing certain conditions.
-    subdirs.sort();
+    // Sort by ctime descending (newest first), then alphabetically.
+    sort_by_ctime_then_name(&mut subdirs);
 
-    for subdir in subdirs {
+    for (subdir, _) in subdirs {
         let socket = match try_shared_subdir(&subdir, our_uid).await {
             Ok(socket) => socket,
             Err(e) => {
